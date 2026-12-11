@@ -311,10 +311,16 @@ jobs:
               if (jpeg.size > 6 && (jpeg[2].toInt() and 0xFF) == 0xFF && (jpeg[3].toInt() and 0xFF) == 0xE1) {
                   at = 4 + (((jpeg[4].toInt() and 0xFF) shl 8) or (jpeg[5].toInt() and 0xFF))
               }
-              val xmp = ("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">" +
-                  "<rdf:Description rdf:about=\"\" xmlns:GCamera=\"http://ns.google.com/photos/1.0/camera/\" " +
-                  "GCamera:MicroVideo=\"1\" GCamera:MicroVideoVersion=\"1\" GCamera:MicroVideoOffset=\"${mp4.size}\" " +
-                  "GCamera:MicroVideoPresentationTimestampUs=\"$presentUs\"/></rdf:RDF></x:xmpmeta>").toByteArray(Charsets.UTF_8)
+              val n = mp4.size
+          val xmp = ("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">" +
+              "<rdf:Description rdf:about=\"\" xmlns:GCamera=\"http://ns.google.com/photos/1.0/camera/\" " +
+              "xmlns:Container=\"http://ns.google.com/photos/1.0/container/\" xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\" " +
+              "GCamera:MotionPhoto=\"1\" GCamera:MotionPhotoVersion=\"1\" GCamera:MotionPhotoPresentationTimestampUs=\"$presentUs\" " +
+              "GCamera:MicroVideo=\"1\" GCamera:MicroVideoVersion=\"1\" GCamera:MicroVideoOffset=\"$n\" GCamera:MicroVideoPresentationTimestampUs=\"$presentUs\">" +
+              "<Container:Directory><rdf:Seq>" +
+              "<rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Mime=\"image/jpeg\" Item:Semantic=\"Primary\" Item:Length=\"0\" Item:Padding=\"0\"/></rdf:li>" +
+              "<rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Mime=\"video/mp4\" Item:Semantic=\"MotionPhoto\" Item:Length=\"$n\" Item:Padding=\"0\"/></rdf:li>" +
+              "</rdf:Seq></Container:Directory></rdf:Description></rdf:RDF></x:xmpmeta>").toByteArray(Charsets.UTF_8)
               val hdr = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray(Charsets.ISO_8859_1)
               val len = 2 + hdr.size + xmp.size
               val o = ByteArrayOutputStream(jpeg.size + mp4.size + len + 8)
@@ -335,6 +341,7 @@ jobs:
           package com.example.livecam
 
           import android.Manifest
+          import android.app.AlertDialog
           import android.content.ContentValues
           import android.content.pm.PackageManager
           import android.graphics.Color
@@ -343,6 +350,7 @@ jobs:
           import android.hardware.camera2.CameraCharacteristics
           import android.hardware.camera2.CameraManager
           import android.net.Uri
+          import android.os.Build
           import android.os.Bundle
           import android.os.Handler
           import android.os.Looper
@@ -380,6 +388,9 @@ jobs:
           class MainActivity : ComponentActivity() {
               private class Lens(val id: String, val focalEq: Float)
 
+              /** Satu cara membuka lensa ultrawide. Dicoba berurutan sampai ada yang berhasil. */
+              private class UwOption(val label: String, val logicalId: String?, val physId: String?, val zoom: Float, val focalEq: Float)
+
               private lateinit var previewView: PreviewView
               private lateinit var status: TextView
               private lateinit var shutter: FrameLayout
@@ -398,8 +409,9 @@ jobs:
               private var imageCapture: ImageCapture? = null
               private var lenses = listOf<Lens>()
               private var mainId: String? = null
-              private var uwId: String? = null
-              private var logicalUw = 0f
+              private val uwOptions = ArrayList<UwOption>()
+              private var diag = ""
+              private var bindToken = 0
               private var isUltra = false
               private var flashOn = false
 
@@ -446,6 +458,7 @@ jobs:
                   status.gravity = Gravity.CENTER
                   status.setPadding(dp(14), dp(6), dp(14), dp(6))
                   status.background = rounded(0x66000000, 16)
+                  status.setOnClickListener { showDiag() }
                   root.addView(status, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(48) })
 
                   val bar = FrameLayout(this)
@@ -507,13 +520,23 @@ jobs:
                   flashBtn.background = circle(if (on) yellow else 0x33FFFFFF)
                   flashBtn.setTextColor(if (on) Color.BLACK else Color.WHITE)
                   flashBtn.alpha = if (has) 1f else 0.35f
-                  val ok = uwId != null || logicalUw > 0f
-                  uwBtn.alpha = if (ok) 1f else 0.35f
-                  uwBtn.text = if (uwId != null || logicalUw <= 0f) "0.5" else String.format(Locale.US, "%.1f", logicalUw)
+                  uwBtn.alpha = if (uwOptions.isNotEmpty()) 1f else 0.35f
+                  val first = uwOptions.firstOrNull()
+                  uwBtn.text = if (first != null && first.zoom < 1f) String.format(Locale.US, "%.1f", first.zoom) else "0.5"
                   uwBtn.setTextColor(if (isUltra) yellow else Color.WHITE)
                   mainBtn.setTextColor(if (!isUltra) yellow else Color.WHITE)
                   uwBtn.setTypeface(null, if (isUltra) Typeface.BOLD else Typeface.NORMAL)
                   mainBtn.setTypeface(null, if (!isUltra) Typeface.BOLD else Typeface.NORMAL)
+              }
+
+              private fun showDiag() {
+                  val n = cameraProvider?.availableCameraInfos?.size ?: 0
+                  val head = "CameraX melihat $n kamera | opsi ultrawide: ${uwOptions.size}\n\n"
+                  AlertDialog.Builder(this)
+                      .setTitle("Diagnostik kamera")
+                      .setMessage(head + diag)
+                      .setPositiveButton("OK", null)
+                      .show()
               }
 
               private fun toggleFlash() {
@@ -527,8 +550,9 @@ jobs:
 
               private fun selectLens(ultra: Boolean) {
                   if (busy || ultra == isUltra) return
-                  if (ultra && uwId == null && logicalUw <= 0f) {
-                      toast("HP ini tidak membuka lensa ultrawide ke aplikasi pihak ketiga")
+                  if (ultra && uwOptions.isEmpty()) {
+                      toast("Tidak ada lensa ultrawide yang dibuka HP ini untuk aplikasi pihak ketiga")
+                      showDiag()
                       return
                   }
                   bind(ultra)
@@ -543,46 +567,116 @@ jobs:
                   }, ContextCompat.getMainExecutor(this))
               }
 
-              /** Deteksi otomatis: hitung focal length setara 35mm tiap kamera belakang, cari yang jauh lebih lebar. */
-              private fun scanLenses() {
-                  val list = ArrayList<Lens>()
-                  try {
-                      val cm = getSystemService(CAMERA_SERVICE) as CameraManager
-                      for (id in cm.cameraIdList) {
-                          val c = cm.getCameraCharacteristics(id)
-                          if (c.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
-                          val f = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.minOrNull() ?: continue
-                          val s = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: continue
-                          val diag = Math.hypot(s.width.toDouble(), s.height.toDouble())
-                          list.add(Lens(id, (f * 43.27 / diag).toFloat()))
-                      }
-                  } catch (_: Exception) {
-                  }
-                  lenses = list
-                  val main = list.firstOrNull { it.id == "0" } ?: list.firstOrNull()
-                  mainId = main?.id
-                  uwId = if (main == null) null else list
-                      .filter { it.id != main.id && it.focalEq >= 8f && it.focalEq < main.focalEq * 0.75f }
-                      .minByOrNull { it.focalEq }?.id
+              private fun eqFocal(c: CameraCharacteristics): Float? {
+                  val f = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.minOrNull() ?: return null
+                  val s = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
+                  val d = Math.hypot(s.width.toDouble(), s.height.toDouble())
+                  return (f * 43.27 / d).toFloat()
               }
 
-              private fun selectorFor(id: String?): CameraSelector {
-                  if (id == null) return CameraSelector.DEFAULT_BACK_CAMERA
-                  return CameraSelector.Builder()
-                      .addCameraFilter { infos -> infos.filter { Camera2CameraInfo.from(it).cameraId == id } }
-                      .build()
+              private fun mm(x: Float?) = if (x == null) "?" else String.format(Locale.US, "%.0f mm", x)
+
+              /** Deteksi otomatis semua kamera belakang, termasuk kamera fisik di dalam kamera logis. */
+              private fun scanLenses() {
+                  val sb = StringBuilder()
+                  val back = ArrayList<Lens>()
+                  val physMap = LinkedHashMap<String, List<String>>()
+                  val cm = getSystemService(CAMERA_SERVICE) as CameraManager
+                  sb.append("${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.SDK_INT}\n\n")
+                  try {
+                      for (id in cm.cameraIdList) {
+                          try {
+                              val c = cm.getCameraCharacteristics(id)
+                              val facing = c.get(CameraCharacteristics.LENS_FACING)
+                              val eq = eqFocal(c)
+                              val phys = c.physicalCameraIds.toList()
+                              val zr = if (Build.VERSION.SDK_INT >= 30) c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
+                              val face = when (facing) {
+                                  CameraCharacteristics.LENS_FACING_FRONT -> "depan"
+                                  CameraCharacteristics.LENS_FACING_BACK -> "belakang"
+                                  else -> "lain"
+                              }
+                              sb.append("ID $id: $face, ${mm(eq)}")
+                              if (zr != null) sb.append(", zoom ${zr.lower}-${zr.upper}")
+                              if (phys.isNotEmpty()) sb.append(", fisik $phys")
+                              sb.append("\n")
+                              if (facing == CameraCharacteristics.LENS_FACING_BACK) {
+                                  if (eq != null) back.add(Lens(id, eq))
+                                  if (phys.isNotEmpty()) physMap[id] = phys
+                              }
+                          } catch (e: Exception) {
+                              sb.append("ID $id: tidak terbaca (${e.message})\n")
+                          }
+                      }
+                  } catch (e: Exception) {
+                      sb.append("Gagal membaca daftar kamera: ${e.message}\n")
+                  }
+                  lenses = back
+                  val main = back.firstOrNull { it.id == "0" } ?: back.firstOrNull()
+                  mainId = main?.id
+                  uwOptions.clear()
+                  if (main != null) {
+                      val limit = main.focalEq * 0.8f
+                      // Cara 1: kamera ultrawide berdiri sendiri di daftar ID
+                      val alone = back.filter { it.id != main.id && it.focalEq >= 8f && it.focalEq < limit }.minByOrNull { it.focalEq }
+                      if (alone != null) uwOptions.add(UwOption("lensa terpisah", alone.id, null, 1f, alone.focalEq))
+                      // Cara 2: kamera fisik di dalam kamera logis (Camera2 physical camera)
+                      var best: UwOption? = null
+                      for ((lid, plist) in physMap) {
+                          for (pid in plist) {
+                              try {
+                                  val eq = eqFocal(cm.getCameraCharacteristics(pid))
+                                  sb.append("  fisik $pid (di ID $lid): ${mm(eq)}\n")
+                                  val cur = best
+                                  if (eq != null && eq >= 8f && eq < limit && (cur == null || eq < cur.focalEq)) {
+                                      best = UwOption("lensa fisik", lid, pid, 1f, eq)
+                                  }
+                              } catch (e: Exception) {
+                                  sb.append("  fisik $pid: tidak terbaca\n")
+                              }
+                          }
+                      }
+                      if (best != null) uwOptions.add(best)
+                      // Cara 3 (zoom lensa di kamera logis) ditambahkan setelah kamera utama terbuka.
+                  }
+                  diag = sb.toString()
+              }
+
+              private fun selectorFor(logicalId: String?, physId: String?): CameraSelector {
+                  if (logicalId == null && physId == null) return CameraSelector.DEFAULT_BACK_CAMERA
+                  val b = CameraSelector.Builder()
+                  if (logicalId != null) {
+                      b.addCameraFilter { infos -> infos.filter { Camera2CameraInfo.from(it).cameraId == logicalId } }
+                  }
+                  if (physId != null) b.setPhysicalCameraId(physId)
+                  return b.build()
               }
 
               private fun bind(ultra: Boolean) {
                   val p = cameraProvider ?: return
-                  p.unbindAll()
                   recorder.reset()
                   session++
                   busy = false
                   shutter.alpha = 1f
-                  val useUw = ultra && uwId != null
-                  val id = if (useUw) uwId else mainId
+                  if (ultra) {
+                      for (o in uwOptions.toList()) {
+                          if (tryBind(p, o)) {
+                              isUltra = true
+                              refreshUi()
+                              return
+                          }
+                          uwOptions.remove(o)
+                      }
+                      toast("Lensa ultrawide gagal dibuka, kembali ke 1x")
+                  }
+                  isUltra = false
+                  if (!tryBind(p, null)) status.text = "Gagal membuka kamera"
+                  refreshUi()
+              }
 
+              private fun tryBind(p: ProcessCameraProvider, o: UwOption?): Boolean {
+                  p.unbindAll()
+                  val sel = if (o == null) selectorFor(mainId, null) else selectorFor(o.logicalId, o.physId)
                   val preview = Preview.Builder().build()
                   preview.setSurfaceProvider(previewView.surfaceProvider)
                   val ic = ImageCapture.Builder()
@@ -604,37 +698,41 @@ jobs:
 
                   val cam: Camera
                   try {
-                      cam = p.bindToLifecycle(this, selectorFor(id), preview, ic, analysis)
+                      cam = p.bindToLifecycle(this, sel, preview, ic, analysis)
                   } catch (e: Exception) {
                       p.unbindAll()
-                      if (useUw) {
-                          uwId = null
-                          toast("Lensa ultrawide terpisah tidak bisa dibuka, mencoba cara lain")
-                          bind(logicalUw > 0f)
-                      } else {
-                          status.text = "Gagal membuka kamera: ${e.message}"
-                      }
-                      return
+                      return false
                   }
                   camera = cam
                   imageCapture = ic
+                  val token = ++bindToken
 
-                  if (!ultra) {
+                  val mainEq = lenses.firstOrNull { it.id == mainId }?.focalEq
+                  if (o == null) {
+                      // Cara 3: lensa ultrawide di dalam kamera utama, dipilih lewat zoom di bawah 1x
                       val z = cam.cameraInfo.zoomState.value
-                      logicalUw = if (z != null && z.minZoomRatio <= 0.75f) z.minZoomRatio else 0f
+                      if (z != null && z.minZoomRatio <= 0.75f && uwOptions.none { it.physId == null && it.zoom < 1f }) {
+                          uwOptions.add(UwOption("zoom lensa", mainId, null, z.minZoomRatio, (mainEq ?: 25f) * z.minZoomRatio))
+                      }
+                  } else {
+                      if (o.zoom < 1f) cam.cameraControl.setZoomRatio(o.zoom)
+                      // Kalau kamera gagal terbuka setelah bind, buang opsi ini dan coba yang lain
+                      cam.cameraInfo.cameraState.observe(this) { st ->
+                          if (token == bindToken && st.error != null) {
+                              bindToken++
+                              uwOptions.remove(o)
+                              toast("Lensa ultrawide gagal dibuka, mencoba cara lain")
+                              bind(true)
+                          }
+                      }
                   }
-                  var zoom = 1f
-                  if (ultra && !useUw && logicalUw > 0f) {
-                      zoom = logicalUw
-                      cam.cameraControl.setZoomRatio(logicalUw)
-                  }
-                  isUltra = ultra
-                  val l = lenses.firstOrNull { it.id == id }
-                  val mm = if (l != null) String.format(Locale.US, "%.0f mm", l.focalEq * zoom) else "?"
-                  val name = if (!ultra) "Utama" else if (useUw) "Ultrawide (lensa terpisah)" else "Ultrawide (lensa via zoom " + String.format(Locale.US, "%.1f", zoom) + "x)"
+
+                  val name = if (o == null) "Utama" else "Ultrawide (${o.label})"
+                  val eq = if (o == null) mainEq else o.focalEq
+                  val idText = if (o?.physId != null) "${o.logicalId}/${o.physId}" else (o?.logicalId ?: mainId ?: "default")
                   val flashNote = if (cam.cameraInfo.hasFlashUnit()) "" else " | tanpa flash"
-                  status.text = "LIVE 3s | $name $mm | ID ${id ?: "default"}$flashNote"
-                  refreshUi()
+                  status.text = "LIVE 3s | $name ${mm(eq)} | ID $idText$flashNote"
+                  return true
               }
 
               // ---------- Live Photo ----------
@@ -699,7 +797,7 @@ jobs:
                           }
                           tryFinish(s)
                       } catch (e: Exception) {
-                          fail(s, "Video gagal: ${e.message}")
+                          fail(s, "Rekaman gagal: ${e.message}")
                       }
                   }
               }
@@ -720,11 +818,11 @@ jobs:
                   if (pair == null) return
                   try {
                       val video = pair.second.readBytes()
+                      // Hanya SATU file: foto JPEG yang di dalamnya sudah tertanam rekaman 3 detik (Live/Motion Photo)
                       val motion = makeMotionPhoto(pair.first, video, us)
                       insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "$baseName.jpg", "image/jpeg", "Pictures/LiveCam", motion)
-                      insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "$baseName.mp4", "video/mp4", "Movies/LiveCam", video)
                       pair.second.delete()
-                      toast("Live Photo tersimpan (Pictures/LiveCam dan Movies/LiveCam)")
+                      toast("Live Photo tersimpan di Pictures/LiveCam. Buka di Google Foto.")
                   } catch (e: Exception) {
                       toast("Gagal menyimpan: ${e.message}")
                   }
