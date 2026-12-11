@@ -1,0 +1,795 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Tulis file proyek
+        run: |
+          mkdir -p app/src/main/java/com/example/livecam
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "LiveCam"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.livecam"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.example.livecam"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+                  freeCompilerArgs += listOf("-opt-in=androidx.camera.camera2.interop.ExperimentalCamera2Interop")
+              }
+          }
+
+          dependencies {
+              val camerax = "1.4.1"
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.activity:activity-ktx:1.9.3")
+              implementation("androidx.camera:camera-core:$camerax")
+              implementation("androidx.camera:camera-camera2:$camerax")
+              implementation("androidx.camera:camera-lifecycle:$camerax")
+              implementation("androidx.camera:camera-view:$camerax")
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-feature android:name="android.hardware.camera.any" android:required="true" />
+              <application
+                  android:label="LiveCam"
+                  android:allowBackup="false"
+                  android:largeHeap="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/livecam/LiveRecorder.kt <<'EOF'
+          package com.example.livecam
+
+          import android.media.Image
+          import android.media.MediaCodec
+          import android.media.MediaCodecInfo
+          import android.media.MediaFormat
+          import android.media.MediaMuxer
+          import androidx.camera.core.ImageProxy
+          import java.io.ByteArrayOutputStream
+          import java.io.File
+          import java.util.ArrayDeque
+          import java.util.concurrent.atomic.AtomicBoolean
+
+          class Frame(val data: ByteArray, val ts: Long)
+
+          /** Menyimpan 1,5 detik frame terakhir (sebelum) lalu 1,5 detik berikutnya (sesudah) shutter. */
+          class LiveRecorder(private val onClip: (List<Frame>, Int, Int, Int, Long) -> Unit) {
+              private val half = 1_500_000_000L
+              private val pre = ArrayDeque<Frame>()
+              private val post = ArrayList<Frame>()
+              private val pool = ArrayDeque<ByteArray>()
+              private val armed = AtomicBoolean(false)
+              private var collecting = false
+              private var t0 = 0L
+
+              fun arm() { armed.set(true) }
+
+              @Synchronized
+              fun reset() {
+                  armed.set(false)
+                  collecting = false
+                  pre.clear()
+                  post.clear()
+                  pool.clear()
+              }
+
+              @Synchronized
+              fun onFrame(img: ImageProxy) {
+                  try {
+                      val w = img.width
+                      val h = img.height
+                      val ts = img.imageInfo.timestamp
+                      val need = w * h * 3 / 2
+                      val buf = pool.pollFirst()?.takeIf { it.size == need } ?: ByteArray(need)
+                      toI420(img, buf)
+                      val f = Frame(buf, ts)
+                      if (collecting) {
+                          post.add(f)
+                          if (ts - t0 >= half) {
+                              collecting = false
+                              val clip = ArrayList<Frame>(pre)
+                              clip.addAll(post)
+                              pre.clear()
+                              post.clear()
+                              onClip(clip, w, h, img.imageInfo.rotationDegrees, t0)
+                          }
+                      } else if (armed.compareAndSet(true, false)) {
+                          collecting = true
+                          t0 = ts
+                          post.add(f)
+                      } else {
+                          pre.addLast(f)
+                          while (pre.size > 0 && ts - pre.peekFirst()!!.ts > half) {
+                              pool.addLast(pre.pollFirst()!!.data)
+                          }
+                      }
+                  } finally {
+                      img.close()
+                  }
+              }
+
+              private fun toI420(img: ImageProxy, out: ByteArray) {
+                  val w = img.width
+                  val h = img.height
+                  var pos = 0
+                  for (p in 0..2) {
+                      val pl = img.planes[p]
+                      val b = pl.buffer
+                      val rs = pl.rowStride
+                      val ps = pl.pixelStride
+                      val pw = if (p == 0) w else w / 2
+                      val ph = if (p == 0) h else h / 2
+                      for (r in 0 until ph) {
+                          val base = r * rs
+                          if (ps == 1) {
+                              b.position(base)
+                              b.get(out, pos, pw)
+                              pos += pw
+                          } else {
+                              for (c in 0 until pw) out[pos + c] = b.get(base + c * ps)
+                              pos += pw
+                          }
+                      }
+                  }
+              }
+          }
+
+          private fun fillInput(img: Image, src: ByteArray, w: Int, h: Int) {
+              var pos = 0
+              for (p in 0..2) {
+                  val pl = img.planes[p]
+                  val b = pl.buffer
+                  val rs = pl.rowStride
+                  val ps = pl.pixelStride
+                  val pw = if (p == 0) w else w / 2
+                  val ph = if (p == 0) h else h / 2
+                  for (r in 0 until ph) {
+                      if (ps == 1) {
+                          b.position(r * rs)
+                          b.put(src, pos, pw)
+                      } else {
+                          for (c in 0 until pw) b.put(r * rs + c * ps, src[pos + c])
+                      }
+                      pos += pw
+                  }
+              }
+          }
+
+          /** Encode frame mentah menjadi MP4 (H.264). Timestamp asli kamera dipakai, jadi durasi = waktu nyata. */
+          fun encodeClip(frames: List<Frame>, w: Int, h: Int, rotation: Int, out: File) {
+              val fmt = MediaFormat.createVideoFormat("video/avc", w, h)
+              fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+              fmt.setInteger(MediaFormat.KEY_BIT_RATE, 8_000_000)
+              fmt.setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+              fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+              val codec = MediaCodec.createEncoderByType("video/avc")
+              codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+              codec.start()
+              val muxer = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+              muxer.setOrientationHint(rotation)
+              var track = -1
+              var started = false
+              val info = MediaCodec.BufferInfo()
+              var idx = 0
+              var inputDone = false
+              var outputDone = false
+              val base = frames.first().ts
+              try {
+                  while (!outputDone) {
+                      if (!inputDone) {
+                          val ib = codec.dequeueInputBuffer(10_000)
+                          if (ib >= 0) {
+                              if (idx < frames.size) {
+                                  val f = frames[idx]
+                                  fillInput(codec.getInputImage(ib)!!, f.data, w, h)
+                                  codec.queueInputBuffer(ib, 0, w * h * 3 / 2, (f.ts - base) / 1000, 0)
+                                  idx++
+                              } else {
+                                  codec.queueInputBuffer(ib, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                  inputDone = true
+                              }
+                          }
+                      }
+                      var ob = codec.dequeueOutputBuffer(info, 10_000)
+                      while (ob != MediaCodec.INFO_TRY_AGAIN_LATER) {
+                          if (ob == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                              track = muxer.addTrack(codec.outputFormat)
+                              muxer.start()
+                              started = true
+                          } else if (ob >= 0) {
+                              val data = codec.getOutputBuffer(ob)!!
+                              if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
+                              if (info.size > 0 && started) {
+                                  data.position(info.offset)
+                                  data.limit(info.offset + info.size)
+                                  muxer.writeSampleData(track, data, info)
+                              }
+                              codec.releaseOutputBuffer(ob, false)
+                              if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
+                                  outputDone = true
+                                  break
+                              }
+                          }
+                          ob = codec.dequeueOutputBuffer(info, 0)
+                      }
+                  }
+              } finally {
+                  try { codec.stop() } catch (_: Exception) {}
+                  codec.release()
+                  try { if (started) muxer.stop() } catch (_: Exception) {}
+                  muxer.release()
+              }
+          }
+
+          /** JPEG + XMP "MicroVideo" + MP4 di akhir file = Motion Photo (dikenali Google Foto). */
+          fun makeMotionPhoto(jpeg: ByteArray, mp4: ByteArray, presentUs: Long): ByteArray {
+              var at = 2
+              if (jpeg.size > 6 && (jpeg[2].toInt() and 0xFF) == 0xFF && (jpeg[3].toInt() and 0xFF) == 0xE1) {
+                  at = 4 + (((jpeg[4].toInt() and 0xFF) shl 8) or (jpeg[5].toInt() and 0xFF))
+              }
+              val xmp = ("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">" +
+                  "<rdf:Description rdf:about=\"\" xmlns:GCamera=\"http://ns.google.com/photos/1.0/camera/\" " +
+                  "GCamera:MicroVideo=\"1\" GCamera:MicroVideoVersion=\"1\" GCamera:MicroVideoOffset=\"${mp4.size}\" " +
+                  "GCamera:MicroVideoPresentationTimestampUs=\"$presentUs\"/></rdf:RDF></x:xmpmeta>").toByteArray(Charsets.UTF_8)
+              val hdr = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray(Charsets.ISO_8859_1)
+              val len = 2 + hdr.size + xmp.size
+              val o = ByteArrayOutputStream(jpeg.size + mp4.size + len + 8)
+              o.write(jpeg, 0, at)
+              o.write(0xFF)
+              o.write(0xE1)
+              o.write(len shr 8)
+              o.write(len and 0xFF)
+              o.write(hdr)
+              o.write(xmp)
+              o.write(jpeg, at, jpeg.size - at)
+              o.write(mp4)
+              return o.toByteArray()
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/livecam/MainActivity.kt <<'EOF'
+          package com.example.livecam
+
+          import android.Manifest
+          import android.content.ContentValues
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.MediaStore
+          import android.util.Size
+          import android.view.Gravity
+          import android.view.Surface
+          import android.view.View
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.ComponentActivity
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.camera.camera2.interop.Camera2CameraInfo
+          import androidx.camera.core.Camera
+          import androidx.camera.core.CameraSelector
+          import androidx.camera.core.ImageAnalysis
+          import androidx.camera.core.ImageCapture
+          import androidx.camera.core.ImageCaptureException
+          import androidx.camera.core.Preview
+          import androidx.camera.core.resolutionselector.AspectRatioStrategy
+          import androidx.camera.core.resolutionselector.ResolutionSelector
+          import androidx.camera.core.resolutionselector.ResolutionStrategy
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.camera.view.PreviewView
+          import androidx.core.content.ContextCompat
+          import java.io.ByteArrayOutputStream
+          import java.io.File
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import java.util.concurrent.Executors
+
+          class MainActivity : ComponentActivity() {
+              private class Lens(val id: String, val focalEq: Float)
+
+              private lateinit var previewView: PreviewView
+              private lateinit var status: TextView
+              private lateinit var shutter: FrameLayout
+              private lateinit var flashBtn: TextView
+              private lateinit var uwBtn: TextView
+              private lateinit var mainBtn: TextView
+
+              private val ui = Handler(Looper.getMainLooper())
+              private val analysisExec = Executors.newSingleThreadExecutor()
+              private val ioExec = Executors.newSingleThreadExecutor()
+              private val encodeExec = Executors.newSingleThreadExecutor()
+              private val recorder = LiveRecorder { frames, w, h, rot, t0 -> onClip(frames, w, h, rot, t0) }
+
+              private var cameraProvider: ProcessCameraProvider? = null
+              private var camera: Camera? = null
+              private var imageCapture: ImageCapture? = null
+              private var lenses = listOf<Lens>()
+              private var mainId: String? = null
+              private var uwId: String? = null
+              private var logicalUw = 0f
+              private var isUltra = false
+              private var flashOn = false
+
+              @Volatile private var busy = false
+              @Volatile private var session = 0
+              private val lock = Any()
+              private var jpeg: ByteArray? = null
+              private var mp4: File? = null
+              private var presentUs = 0L
+              private var baseName = ""
+
+              private val yellow = 0xFFFFD60A.toInt()
+
+              private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+                  if (ok) startCamera() else status.text = "Izin kamera diperlukan"
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun rounded(color: Int, r: Int) = GradientDrawable().apply {
+                  cornerRadius = dp(r).toFloat()
+                  setColor(color)
+              }
+
+              private fun circle(color: Int) = GradientDrawable().apply {
+                  shape = GradientDrawable.OVAL
+                  setColor(color)
+              }
+
+              private fun toast(m: String) = runOnUiThread { Toast.makeText(this, m, Toast.LENGTH_LONG).show() }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val root = FrameLayout(this)
+                  root.setBackgroundColor(Color.BLACK)
+
+                  previewView = PreviewView(this)
+                  previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
+                  root.addView(previewView, FrameLayout.LayoutParams(-1, -1))
+
+                  status = TextView(this)
+                  status.setTextColor(Color.WHITE)
+                  status.textSize = 12f
+                  status.gravity = Gravity.CENTER
+                  status.setPadding(dp(14), dp(6), dp(14), dp(6))
+                  status.background = rounded(0x66000000, 16)
+                  root.addView(status, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(48) })
+
+                  val bar = FrameLayout(this)
+                  root.addView(bar, FrameLayout.LayoutParams(-1, dp(190), Gravity.BOTTOM))
+
+                  shutter = FrameLayout(this)
+                  val ring = View(this)
+                  ring.background = GradientDrawable().apply {
+                      shape = GradientDrawable.OVAL
+                      setColor(Color.TRANSPARENT)
+                      setStroke(dp(4), Color.WHITE)
+                  }
+                  val dot = View(this)
+                  dot.background = circle(Color.WHITE)
+                  shutter.addView(ring, FrameLayout.LayoutParams(-1, -1))
+                  shutter.addView(dot, FrameLayout.LayoutParams(dp(64), dp(64), Gravity.CENTER))
+                  shutter.setOnClickListener { takeLive() }
+                  bar.addView(shutter, FrameLayout.LayoutParams(dp(84), dp(84), Gravity.CENTER))
+
+                  flashBtn = TextView(this)
+                  flashBtn.text = "\u26A1"
+                  flashBtn.textSize = 22f
+                  flashBtn.gravity = Gravity.CENTER
+                  flashBtn.setOnClickListener { toggleFlash() }
+                  bar.addView(flashBtn, FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER_VERTICAL or Gravity.START).apply { marginStart = dp(28) })
+
+                  val pill = LinearLayout(this)
+                  pill.orientation = LinearLayout.HORIZONTAL
+                  pill.gravity = Gravity.CENTER_VERTICAL
+                  pill.background = rounded(0x66000000, 22)
+                  uwBtn = lensText("0.5")
+                  mainBtn = lensText("1x")
+                  uwBtn.setOnClickListener { selectLens(true) }
+                  mainBtn.setOnClickListener { selectLens(false) }
+                  pill.addView(uwBtn)
+                  pill.addView(mainBtn)
+                  bar.addView(pill, FrameLayout.LayoutParams(-2, dp(44), Gravity.CENTER_VERTICAL or Gravity.END).apply { marginEnd = dp(24) })
+
+                  setContentView(root)
+                  refreshUi()
+
+                  if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()
+                  else permLauncher.launch(Manifest.permission.CAMERA)
+              }
+
+              private fun lensText(t: String): TextView {
+                  val v = TextView(this)
+                  v.text = t
+                  v.textSize = 15f
+                  v.gravity = Gravity.CENTER
+                  v.setTextColor(Color.WHITE)
+                  v.setPadding(dp(14), dp(10), dp(14), dp(10))
+                  return v
+              }
+
+              private fun refreshUi() {
+                  val has = camera?.cameraInfo?.hasFlashUnit() == true
+                  val on = flashOn && has
+                  flashBtn.background = circle(if (on) yellow else 0x33FFFFFF)
+                  flashBtn.setTextColor(if (on) Color.BLACK else Color.WHITE)
+                  flashBtn.alpha = if (has) 1f else 0.35f
+                  val ok = uwId != null || logicalUw > 0f
+                  uwBtn.alpha = if (ok) 1f else 0.35f
+                  uwBtn.text = if (uwId != null || logicalUw <= 0f) "0.5" else String.format(Locale.US, "%.1f", logicalUw)
+                  uwBtn.setTextColor(if (isUltra) yellow else Color.WHITE)
+                  mainBtn.setTextColor(if (!isUltra) yellow else Color.WHITE)
+                  uwBtn.setTypeface(null, if (isUltra) Typeface.BOLD else Typeface.NORMAL)
+                  mainBtn.setTypeface(null, if (!isUltra) Typeface.BOLD else Typeface.NORMAL)
+              }
+
+              private fun toggleFlash() {
+                  if (camera?.cameraInfo?.hasFlashUnit() != true) {
+                      toast("Kamera ini tidak punya flash")
+                      return
+                  }
+                  flashOn = !flashOn
+                  refreshUi()
+              }
+
+              private fun selectLens(ultra: Boolean) {
+                  if (busy || ultra == isUltra) return
+                  if (ultra && uwId == null && logicalUw <= 0f) {
+                      toast("HP ini tidak membuka lensa ultrawide ke aplikasi pihak ketiga")
+                      return
+                  }
+                  bind(ultra)
+              }
+
+              private fun startCamera() {
+                  val f = ProcessCameraProvider.getInstance(this)
+                  f.addListener({
+                      cameraProvider = f.get()
+                      scanLenses()
+                      bind(false)
+                  }, ContextCompat.getMainExecutor(this))
+              }
+
+              /** Deteksi otomatis: hitung focal length setara 35mm tiap kamera belakang, cari yang jauh lebih lebar. */
+              private fun scanLenses() {
+                  val list = ArrayList<Lens>()
+                  try {
+                      val cm = getSystemService(CAMERA_SERVICE) as CameraManager
+                      for (id in cm.cameraIdList) {
+                          val c = cm.getCameraCharacteristics(id)
+                          if (c.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
+                          val f = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.minOrNull() ?: continue
+                          val s = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: continue
+                          val diag = Math.hypot(s.width.toDouble(), s.height.toDouble())
+                          list.add(Lens(id, (f * 43.27 / diag).toFloat()))
+                      }
+                  } catch (_: Exception) {
+                  }
+                  lenses = list
+                  val main = list.firstOrNull { it.id == "0" } ?: list.firstOrNull()
+                  mainId = main?.id
+                  uwId = if (main == null) null else list
+                      .filter { it.id != main.id && it.focalEq >= 8f && it.focalEq < main.focalEq * 0.75f }
+                      .minByOrNull { it.focalEq }?.id
+              }
+
+              private fun selectorFor(id: String?): CameraSelector {
+                  if (id == null) return CameraSelector.DEFAULT_BACK_CAMERA
+                  return CameraSelector.Builder()
+                      .addCameraFilter { infos -> infos.filter { Camera2CameraInfo.from(it).cameraId == id } }
+                      .build()
+              }
+
+              private fun bind(ultra: Boolean) {
+                  val p = cameraProvider ?: return
+                  p.unbindAll()
+                  recorder.reset()
+                  session++
+                  busy = false
+                  shutter.alpha = 1f
+                  val useUw = ultra && uwId != null
+                  val id = if (useUw) uwId else mainId
+
+                  val preview = Preview.Builder().build()
+                  preview.setSurfaceProvider(previewView.surfaceProvider)
+                  val ic = ImageCapture.Builder()
+                      .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                      .setFlashMode(ImageCapture.FLASH_MODE_OFF)
+                      .setTargetRotation(Surface.ROTATION_0)
+                      .build()
+                  val analysis = ImageAnalysis.Builder()
+                      .setResolutionSelector(
+                          ResolutionSelector.Builder()
+                              .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                              .setResolutionStrategy(ResolutionStrategy(Size(960, 540), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
+                              .build()
+                      )
+                      .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                      .setTargetRotation(Surface.ROTATION_0)
+                      .build()
+                  analysis.setAnalyzer(analysisExec) { img -> recorder.onFrame(img) }
+
+                  val cam: Camera
+                  try {
+                      cam = p.bindToLifecycle(this, selectorFor(id), preview, ic, analysis)
+                  } catch (e: Exception) {
+                      p.unbindAll()
+                      if (useUw) {
+                          uwId = null
+                          toast("Lensa ultrawide terpisah tidak bisa dibuka, mencoba cara lain")
+                          bind(logicalUw > 0f)
+                      } else {
+                          status.text = "Gagal membuka kamera: ${e.message}"
+                      }
+                      return
+                  }
+                  camera = cam
+                  imageCapture = ic
+
+                  if (!ultra) {
+                      val z = cam.cameraInfo.zoomState.value
+                      logicalUw = if (z != null && z.minZoomRatio <= 0.75f) z.minZoomRatio else 0f
+                  }
+                  var zoom = 1f
+                  if (ultra && !useUw && logicalUw > 0f) {
+                      zoom = logicalUw
+                      cam.cameraControl.setZoomRatio(logicalUw)
+                  }
+                  isUltra = ultra
+                  val l = lenses.firstOrNull { it.id == id }
+                  val mm = if (l != null) String.format(Locale.US, "%.0f mm", l.focalEq * zoom) else "?"
+                  val name = if (!ultra) "Utama" else if (useUw) "Ultrawide (lensa terpisah)" else "Ultrawide (lensa via zoom " + String.format(Locale.US, "%.1f", zoom) + "x)"
+                  val flashNote = if (cam.cameraInfo.hasFlashUnit()) "" else " | tanpa flash"
+                  status.text = "LIVE 3s | $name $mm | ID ${id ?: "default"}$flashNote"
+                  refreshUi()
+              }
+
+              // ---------- Live Photo ----------
+
+              private fun takeLive() {
+                  val cam = camera ?: return
+                  if (busy) return
+                  busy = true
+                  shutter.alpha = 0.4f
+                  val s = ++session
+                  synchronized(lock) {
+                      jpeg = null
+                      mp4 = null
+                  }
+                  baseName = "LIVE_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                  val torch = flashOn && cam.cameraInfo.hasFlashUnit()
+                  val ctl = cam.cameraControl
+                  recorder.arm()
+                  if (torch) {
+                      // Tepat 2 kedipan: 0-500 ms, lalu 800-1300 ms. Foto diambil saat kedipan pertama menyala.
+                      ctl.enableTorch(true)
+                      ui.postDelayed({ shootStill(s) }, 300)
+                      ui.postDelayed({ ctl.enableTorch(false) }, 500)
+                      ui.postDelayed({ ctl.enableTorch(true) }, 800)
+                      ui.postDelayed({ ctl.enableTorch(false) }, 1300)
+                  } else {
+                      shootStill(s)
+                  }
+                  ui.postDelayed({ fail(s, "Waktu habis, coba lagi") }, 10000)
+              }
+
+              private fun shootStill(s: Int) {
+                  val ic = imageCapture ?: return fail(s, "Kamera belum siap")
+                  val bos = ByteArrayOutputStream()
+                  ic.takePicture(
+                      ImageCapture.OutputFileOptions.Builder(bos).build(),
+                      ioExec,
+                      object : ImageCapture.OnImageSavedCallback {
+                          override fun onImageSaved(r: ImageCapture.OutputFileResults) {
+                              if (s != session) return
+                              synchronized(lock) { jpeg = bos.toByteArray() }
+                              tryFinish(s)
+                          }
+
+                          override fun onError(e: ImageCaptureException) {
+                              fail(s, "Foto gagal: ${e.message}")
+                          }
+                      }
+                  )
+              }
+
+              private fun onClip(frames: List<Frame>, w: Int, h: Int, rot: Int, t0: Long) {
+                  val s = session
+                  encodeExec.execute {
+                      try {
+                          val f = File(cacheDir, "clip_$s.mp4")
+                          encodeClip(frames, w, h, rot, f)
+                          if (s != session) return@execute
+                          synchronized(lock) {
+                              mp4 = f
+                              presentUs = (t0 - frames.first().ts) / 1000
+                          }
+                          tryFinish(s)
+                      } catch (e: Exception) {
+                          fail(s, "Video gagal: ${e.message}")
+                      }
+                  }
+              }
+
+              private fun tryFinish(s: Int) {
+                  if (s != session) return
+                  var us = 0L
+                  val pair = synchronized(lock) {
+                      val a = jpeg
+                      val b = mp4
+                      if (a != null && b != null) {
+                          jpeg = null
+                          mp4 = null
+                          us = presentUs
+                          Pair(a, b)
+                      } else null
+                  }
+                  if (pair == null) return
+                  try {
+                      val video = pair.second.readBytes()
+                      val motion = makeMotionPhoto(pair.first, video, us)
+                      insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "$baseName.jpg", "image/jpeg", "Pictures/LiveCam", motion)
+                      insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "$baseName.mp4", "video/mp4", "Movies/LiveCam", video)
+                      pair.second.delete()
+                      toast("Live Photo tersimpan (Pictures/LiveCam dan Movies/LiveCam)")
+                  } catch (e: Exception) {
+                      toast("Gagal menyimpan: ${e.message}")
+                  }
+                  session++
+                  busy = false
+                  runOnUiThread { shutter.alpha = 1f }
+              }
+
+              private fun fail(s: Int, msg: String) {
+                  if (s != session) return
+                  session++
+                  synchronized(lock) {
+                      jpeg = null
+                      mp4 = null
+                  }
+                  busy = false
+                  runOnUiThread {
+                      shutter.alpha = 1f
+                      camera?.cameraControl?.enableTorch(false)
+                  }
+                  toast(msg)
+              }
+
+              private fun insert(collection: Uri, name: String, mime: String, dir: String, data: ByteArray) {
+                  val v = ContentValues()
+                  v.put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                  v.put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                  v.put(MediaStore.MediaColumns.RELATIVE_PATH, dir)
+                  v.put(MediaStore.MediaColumns.IS_PENDING, 1)
+                  val uri = contentResolver.insert(collection, v) ?: throw IllegalStateException("insert gagal")
+                  contentResolver.openOutputStream(uri)!!.use { it.write(data) }
+                  val done = ContentValues()
+                  done.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                  contentResolver.update(uri, done, null, null)
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  ui.removeCallbacksAndMessages(null)
+                  try { camera?.cameraControl?.enableTorch(false) } catch (_: Exception) {}
+                  session++
+                  busy = false
+                  recorder.reset()
+                  synchronized(lock) {
+                      jpeg = null
+                      mp4 = null
+                  }
+                  shutter.alpha = 1f
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Siapkan file APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk LiveCam.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LiveCam-APK
+          path: LiveCam.apk
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: LiveCam build ${{ github.run_number }}
+          files: LiveCam.apk
